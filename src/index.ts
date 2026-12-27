@@ -15,8 +15,10 @@ import {
 import { RouterOSAPI } from "routeros-client";
 import express from "express";
 import cors from "cors";
+import crypto from "node:crypto";
 import dotenv from "dotenv";
 import { log, color } from "./logger.js";
+import { clampTimeout, createGate, expandCidr, inScope, parsePorts, resolveInScope, scanHost } from "./scanner.js";
 
 dotenv.config();
 
@@ -26,11 +28,27 @@ const MIKROTIK_PASSWORD = process.env.MIKROTIK_PASSWORD || "";
 const MIKROTIK_PORT = parseInt(process.env.MIKROTIK_PORT || "2022", 10);
 const PORT = parseInt(process.env.PORT || "2024", 10);
 
-// Authentication & OAuth 2.0 Configuration
-const OAUTH_CLIENT_ID = process.env.MCP_CLIENT_ID || "mcp-mikrotik-client";
-const OAUTH_CLIENT_SECRET = process.env.MCP_CLIENT_SECRET || "mcp-secret-key-12345";
-const OAUTH_AUTH_CODE = process.env.MCP_AUTH_CODE || "code_" + OAUTH_CLIENT_SECRET.slice(0, 16);
-const OAUTH_ACCESS_TOKEN = process.env.MCP_TOKEN || "mcp_mikrotik_token_12345";
+// Auth config: everything comes from env, no default credentials exist.
+const MCP_TOKEN = process.env.MCP_TOKEN || "";
+const OAUTH_CLIENT_ID = process.env.MCP_CLIENT_ID || "";
+const OAUTH_CLIENT_SECRET = process.env.MCP_CLIENT_SECRET || "";
+const OAUTH_ENABLED = Boolean(OAUTH_CLIENT_ID && OAUTH_CLIENT_SECRET);
+const REDIRECT_URIS = (process.env.MCP_REDIRECT_URIS || "").split(",").map(s => s.trim()).filter(Boolean);
+const CORS_ORIGINS = (process.env.MCP_CORS_ORIGINS || "").split(",").map(s => s.trim()).filter(Boolean);
+const ALLOW_WRITE = process.env.MCP_ALLOW_WRITE === "true";
+
+function sameSecret(a: string, b: string): boolean {
+  const ab = Buffer.from(a), bb = Buffer.from(b);
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
+function maskArgs(value: any): any {
+  if (Array.isArray(value)) return value.map(maskArgs);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, /pass|secret|token|code|key/i.test(k) ? "***" : maskArgs(v)]));
+  }
+  return value;
+}
 
 export const MCP_TOOLS_LIST = [
   {
@@ -89,7 +107,7 @@ export const MCP_TOOLS_LIST = [
       type: "object",
       properties: {
         address: { type: "string", description: "Target IP or hostname to ping (e.g. 8.8.8.8 or google.com)" },
-        count: { type: "string", description: "Number of ping packets to send (default: 4)" }
+        count: { type: "number", description: "Number of ping packets to send, 1-20 (default: 4)" }
       },
       required: ["address"]
     },
@@ -106,7 +124,7 @@ export const MCP_TOOLS_LIST = [
   },
   {
     name: "mikrotik_run_command",
-    description: "Run any arbitrary RouterOS API menu path and command (e.g. /ip/service/print, /system/clock/print, /ip/route/set).",
+    description: "Run a RouterOS API menu path. Read-only by default: only menus ending in /print are allowed unless MCP_ALLOW_WRITE=true.",
     inputSchema: {
       type: "object",
       properties: {
@@ -115,7 +133,33 @@ export const MCP_TOOLS_LIST = [
       },
       required: ["menu"],
     },
-  }
+  },
+  {
+    name: "scan_ports",
+    description: "TCP connect scan of one host (IPv4 or hostname) from the machine running this server. Scope limited to MCP_SCAN_ALLOW CIDRs (default: loopback + private ranges).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        host: { type: "string", description: "IPv4 address or hostname to scan" },
+        ports: { type: "string", description: 'Ports to probe, e.g. "22,80,443" or "1-1024". Default: common TCP ports' },
+        timeout: { type: "number", description: "Per-port timeout in ms (100-5000, default 600)" },
+      },
+      required: ["host"],
+    },
+  },
+  {
+    name: "scan_subnet",
+    description: "Discover hosts with open ports on an IPv4 subnet (/24 max, private ranges by default). Returns host -> open ports.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cidr: { type: "string", description: 'Subnet to scan, e.g. "192.168.88.0/24"' },
+        ports: { type: "string", description: "Ports to probe (same syntax as scan_ports)" },
+        timeout: { type: "number", description: "Per-port timeout in ms (100-5000, default 600)" },
+      },
+      required: ["cidr"],
+    },
+  },
 ];
 
 export class McpMikrotikServer {
@@ -178,21 +222,21 @@ export class McpMikrotikServer {
   }
 
   private async executeMikrotik<T>(fn: () => Promise<T>): Promise<T> {
+    await this.connectApi();
     try {
-      await this.connectApi();
       return await fn();
     } catch (err: any) {
-      log(`${color.yellow("[ROUTEROS]")} Query failed, reconnecting and retrying once: ${err?.message || err}`, "warning");
+      // No blind retry: non-idempotent RouterOS commands must not run twice. Drop the socket so the next call reconnects.
+      log(`${color.yellow("[ROUTEROS]")} Query failed, resetting connection: ${err?.message || err}`, "warning");
       this.closeApi();
       this.api = this.createRouterApi();
-      await this.api.connect();
-      return await fn();
+      throw err;
     }
   }
 
   public async handleToolCall(name: string, args: any): Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }> {
     const startTime = Date.now();
-    const argSummary = args && Object.keys(args).length > 0 ? ` with params: ${JSON.stringify(args)}` : "";
+    const argSummary = args && Object.keys(args).length > 0 ? ` with params: ${JSON.stringify(maskArgs(args))}` : "";
     log(`${color.blue("[TOOL]")} Executing ${color.cyan(name)}${argSummary}`, "info");
 
     try {
@@ -245,7 +289,8 @@ export class McpMikrotikServer {
     }
     if (name === "mikrotik_ping") {
       const { address, count } = args || {};
-      const pingCount = String(count || "4");
+      if (typeof address !== "string" || !address.trim()) throw new Error("mikrotik_ping requires address");
+      const pingCount = String(Math.min(20, Math.max(1, Math.trunc(Number(count ?? 4)) || 4)));
       const response = await this.executeMikrotik(async () => {
         return await (this.api as any).write("/ping", [`=address=${address}`, `=count=${pingCount}`]);
       });
@@ -259,6 +304,12 @@ export class McpMikrotikServer {
     }
     if (name === "mikrotik_run_command") {
       const { menu, params } = args || {};
+      if (typeof menu !== "string" || !/^\/[A-Za-z0-9_\-/]+$/.test(menu)) {
+        throw new Error("menu must be a RouterOS API path like /ip/address/print");
+      }
+      if (!ALLOW_WRITE && !/\/print(\/|$)/.test(menu)) {
+        throw new Error("read-only mode: only .../print menus are allowed. Set MCP_ALLOW_WRITE=true to enable writes.");
+      }
       const response = await this.executeMikrotik(async () => {
         if (params) {
           if (Array.isArray(params)) {
@@ -272,6 +323,31 @@ export class McpMikrotikServer {
         return await this.api.write(menu);
       });
       return { content: [{ type: "text", text: JSON.stringify(response, null, 2) }] };
+    }
+    if (name === "scan_ports") {
+      const { host, ports, timeout } = args || {};
+      if (!host || typeof host !== "string") throw new Error("scan_ports requires host");
+      const ip = await resolveInScope(host);
+      const open = await scanHost(ip, parsePorts(ports), clampTimeout(timeout));
+      return { content: [{ type: "text", text: JSON.stringify({ host, ip, open_ports: open }, null, 2) }] };
+    }
+    if (name === "scan_subnet") {
+      const { cidr, ports, timeout } = args || {};
+      const hosts = expandCidr(String(cidr || ""));
+      const denied = hosts.find(h => !inScope(h));
+      if (denied) throw new Error(`Subnet range is outside scan scope (e.g. ${denied}). Adjust MCP_SCAN_ALLOW.`);
+      const portList = parsePorts(ports);
+      if (hosts.length * portList.length > 65536) {
+        throw new Error(`Too many probes (${hosts.length} hosts x ${portList.length} ports). Narrow the subnet or port list (max 65536 probes per call).`);
+      }
+      const timeoutMs = clampTimeout(timeout);
+      const gate = createGate();
+      const found: Record<string, number[]> = {};
+      await Promise.all(hosts.map(async h => {
+        const open = await scanHost(h, portList, timeoutMs, gate);
+        if (open.length > 0) found[h] = open;
+      }));
+      return { content: [{ type: "text", text: JSON.stringify({ cidr, probed_hosts: hosts.length, probed_ports: portList.length, hosts: found }, null, 2) }] };
     }
 
     throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
@@ -360,43 +436,29 @@ export class McpMikrotikServer {
 
   async run() {
     const app = express();
-    app.use(cors());
+    app.use(cors({ origin: CORS_ORIGINS.length ? CORS_ORIGINS : false }));
 
     const sessions = new Map<string, { transport: SSEServerTransport; server: Server }>();
 
-    // Authentication middleware
+    // Authentication middleware: Bearer token in header only (never query string, never a client secret).
     const requireAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
       const authHeader = req.headers.authorization;
-      const tokenQuery = (req.query.token as string | undefined) || (req.query.key as string | undefined);
-      
       const bearerToken = authHeader?.toLowerCase().startsWith("bearer ")
         ? authHeader.slice(7).trim()
         : null;
 
-      if (bearerToken && (bearerToken === OAUTH_ACCESS_TOKEN || bearerToken === OAUTH_CLIENT_SECRET)) {
+      if (bearerToken && sameSecret(bearerToken, MCP_TOKEN)) {
         return next();
       }
 
-      if (tokenQuery && (tokenQuery === OAUTH_ACCESS_TOKEN || tokenQuery === OAUTH_CLIENT_SECRET)) {
-        return next();
-      }
-      
-      log(`${color.yellow("[SECURITY]")} Unauthorized access attempt from ${req.ip} to ${req.method} ${req.url}`, "warning");
-      return res.status(401).json({ error: "Unauthorized", message: "Authentication Required" });
+      log(`${color.yellow("[SECURITY]")} Unauthorized access attempt from ${req.ip} to ${req.method} ${req.path}`, "warning");
+      res.setHeader("WWW-Authenticate", 'Bearer realm="mcp-mikrotik"');
+      return res.status(401).json({ error: "Unauthorized" });
     };
 
-    // Health check endpoint
+    // Health check endpoint: liveness only, no router details.
     app.get("/health", (req, res) => {
-      res.json({
-        status: "ok",
-        version: "1.0.0",
-        uptime_seconds: process.uptime(),
-        mikrotik: {
-          host: MIKROTIK_HOST,
-          port: MIKROTIK_PORT,
-          connected: !!(this.api && this.api.connected)
-        }
-      });
+      res.json({ status: "ok", version: "1.0.0", uptime_seconds: process.uptime() });
     });
 
     // Direct API call endpoint
@@ -419,52 +481,106 @@ export class McpMikrotikServer {
       res.json({ tools: MCP_TOOLS_LIST });
     });
 
-    // OAUTH 2.0 Discovery & Endpoints for Gemini Spark & Cloud Clients
-    const protectedResourceResponse = (req: express.Request, res: express.Response) => {
-      const baseUrl = `${req.headers["x-forwarded-proto"] || req.protocol}://${req.get("host")}`;
-      res.json({
-        resource: `${baseUrl}${req.path.replace("/.well-known/oauth-protected-resource", "")}`,
-        authorization_servers: [ baseUrl ]
-      });
-    };
-    app.get("/.well-known/oauth-protected-resource/sse", protectedResourceResponse);
-    app.get("/.well-known/oauth-protected-resource", protectedResourceResponse);
+    // OAuth 2.0 endpoints: only active when MCP_CLIENT_ID + MCP_CLIENT_SECRET are configured.
+    const authCodes = new Map<string, { clientId: string; redirectUri: string; expires: number }>();
+    const refreshTokens = new Map<string, { clientId: string }>();
 
-    const authServerMetadata = (req: express.Request, res: express.Response) => {
-      const baseUrl = `${req.headers["x-forwarded-proto"] || req.protocol}://${req.get("host")}`;
-      res.json({
-        issuer: baseUrl,
-        authorization_endpoint: `${baseUrl}/authorize`,
-        token_endpoint: `${baseUrl}/token`,
-        token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "none"],
-        grant_types_supported: ["authorization_code", "client_credentials"],
-        response_types_supported: ["code"],
-        scopes_supported: ["mcp", "read", "write"]
-      });
-    };
-    app.get("/.well-known/oauth-authorization-server", authServerMetadata);
-    app.get("/.well-known/openid-configuration", authServerMetadata);
-
-    app.get("/authorize", (req, res) => {
-      const redirectUri = req.query.redirect_uri as string;
-      const state = req.query.state as string;
-      if (redirectUri) {
-        const url = new URL(redirectUri);
-        url.searchParams.set("code", OAUTH_AUTH_CODE);
-        if (state) url.searchParams.set("state", state);
-        return res.redirect(url.toString());
+    const clientAuthed = (req: express.Request): boolean => {
+      let id = "", secret = "";
+      const h = req.headers.authorization;
+      if (h?.toLowerCase().startsWith("basic ")) {
+        const [a, b] = Buffer.from(h.slice(6).trim(), "base64").toString().split(":");
+        id = a ?? "";
+        secret = b ?? "";
       }
-      res.json({ code: OAUTH_AUTH_CODE, state });
-    });
+      if (!id) {
+        id = typeof req.body?.client_id === "string" ? req.body.client_id : "";
+        secret = typeof req.body?.client_secret === "string" ? req.body.client_secret : "";
+      }
+      return sameSecret(id, OAUTH_CLIENT_ID) && sameSecret(secret, OAUTH_CLIENT_SECRET);
+    };
 
-    app.post("/token", express.urlencoded({ extended: true }), express.json(), (req, res) => {
-      res.json({
-        access_token: OAUTH_ACCESS_TOKEN,
-        token_type: "Bearer",
-        expires_in: 31536000,
-        refresh_token: "refresh-token-mcp-mikrotik"
+    if (OAUTH_ENABLED) {
+      const baseUrlFor = (req: express.Request) => `${req.headers["x-forwarded-proto"] || req.protocol}://${req.get("host")}`;
+
+      const protectedResourceResponse = (req: express.Request, res: express.Response) => {
+        res.json({
+          resource: `${baseUrlFor(req)}${req.path.replace("/.well-known/oauth-protected-resource", "")}`,
+          authorization_servers: [ baseUrlFor(req) ],
+        });
+      };
+      app.get("/.well-known/oauth-protected-resource/sse", protectedResourceResponse);
+      app.get("/.well-known/oauth-protected-resource", protectedResourceResponse);
+
+      const authServerMetadata = (req: express.Request, res: express.Response) => {
+        const baseUrl = baseUrlFor(req);
+        res.json({
+          issuer: baseUrl,
+          authorization_endpoint: `${baseUrl}/authorize`,
+          token_endpoint: `${baseUrl}/token`,
+          token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
+          grant_types_supported: ["authorization_code", "client_credentials", "refresh_token"],
+          response_types_supported: ["code"],
+          scopes_supported: ["mcp"],
+        });
+      };
+      app.get("/.well-known/oauth-authorization-server", authServerMetadata);
+      app.get("/.well-known/openid-configuration", authServerMetadata);
+
+      app.get("/authorize", (req, res) => {
+        const redirectUri = typeof req.query.redirect_uri === "string" ? req.query.redirect_uri : "";
+        const clientId = typeof req.query.client_id === "string" ? req.query.client_id : "";
+        if (!REDIRECT_URIS.includes(redirectUri)) {
+          return res.status(400).json({ error: "invalid_request", error_description: "redirect_uri not in MCP_REDIRECT_URIS allowlist" });
+        }
+        if (!sameSecret(clientId, OAUTH_CLIENT_ID)) {
+          return res.status(400).json({ error: "invalid_request", error_description: "unknown client_id" });
+        }
+        const code = crypto.randomBytes(24).toString("base64url");
+        authCodes.set(code, { clientId, redirectUri, expires: Date.now() + 5 * 60_000 });
+        const url = new URL(redirectUri);
+        url.searchParams.set("code", code);
+        if (typeof req.query.state === "string") url.searchParams.set("state", req.query.state);
+        res.redirect(url.toString());
       });
-    });
+
+      const issueToken = (res: express.Response) => {
+        const refresh = crypto.randomBytes(32).toString("base64url");
+        refreshTokens.set(refresh, { clientId: OAUTH_CLIENT_ID });
+        res.json({ access_token: MCP_TOKEN, token_type: "Bearer", expires_in: 3600, refresh_token: refresh });
+      };
+
+      app.post("/token", express.urlencoded({ extended: true }), express.json(), (req, res) => {
+        if (!clientAuthed(req)) return res.status(401).json({ error: "invalid_client" });
+        const grant = req.body?.grant_type;
+        if (grant === "client_credentials") return issueToken(res);
+        if (grant === "authorization_code") {
+          const code = typeof req.body?.code === "string" ? req.body.code : "";
+          const rec = authCodes.get(code);
+          if (!rec || rec.expires < Date.now() || rec.clientId !== OAUTH_CLIENT_ID) {
+            authCodes.delete(code);
+            return res.status(400).json({ error: "invalid_grant" });
+          }
+          if (typeof req.body?.redirect_uri === "string" && req.body.redirect_uri !== rec.redirectUri) {
+            return res.status(400).json({ error: "invalid_grant", error_description: "redirect_uri mismatch" });
+          }
+          authCodes.delete(code);
+          return issueToken(res);
+        }
+        if (grant === "refresh_token") {
+          const rt = typeof req.body?.refresh_token === "string" ? req.body.refresh_token : "";
+          if (!refreshTokens.has(rt)) return res.status(400).json({ error: "invalid_grant" });
+          refreshTokens.delete(rt);
+          return issueToken(res);
+        }
+        return res.status(400).json({ error: "unsupported_grant_type" });
+      });
+
+      setInterval(() => {
+        const now = Date.now();
+        for (const [c, rec] of authCodes) if (rec.expires < now) authCodes.delete(c);
+      }, 60_000).unref();
+    }
 
     // Streamable HTTP Transport
     const handleStreamableHttp = async (req: express.Request, res: express.Response) => {
@@ -503,19 +619,13 @@ export class McpMikrotikServer {
     };
 
     app.post("/mcp", express.json(), requireAuth, handleStreamableHttp);
+    app.get("/mcp", (_req, res) => res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null }));
+    app.delete("/mcp", (_req, res) => res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null }));
 
     // SSE Transport
     app.get("/sse", requireAuth, async (req, res) => {
-      const authHeader = req.headers.authorization;
-      const headerToken = (authHeader && authHeader.toLowerCase().startsWith("bearer ")) ? authHeader.slice(7).trim() : undefined;
-      const token = (req.query.token as string | undefined) || (req.query.key as string | undefined) || headerToken || OAUTH_ACCESS_TOKEN;
-
       const server = this.createMcpServer();
-      const dummyEndpoint = "/message";
-      const transport = new SSEServerTransport(dummyEndpoint, res);
-      
-      const actualEndpoint = `/message?sessionId=${transport.sessionId}&token=${encodeURIComponent(token)}`;
-      (transport as any)._endpoint = actualEndpoint;
+      const transport = new SSEServerTransport("/message", res);
 
       await server.connect(transport);
       sessions.set(transport.sessionId, { transport, server });
@@ -532,21 +642,15 @@ export class McpMikrotikServer {
 
     app.post("/message", express.json(), requireAuth, async (req, res) => {
       const sessionId = (req.query.sessionId as string | undefined) || (req.headers["x-session-id"] as string | undefined);
-      let session = sessionId ? sessions.get(sessionId) : undefined;
-      if (!session && sessions.size > 0) {
-        session = Array.from(sessions.values()).pop();
-      }
+      const session = sessionId ? sessions.get(sessionId) : undefined;
+      if (!session) return res.status(404).json({ error: "No active SSE session" });
 
-      if (session) {
-        try {
-          await session.transport.handlePostMessage(req, res, req.body);
-        } catch (err: any) {
-          if (!res.headersSent) {
-            res.status(500).send(err?.message || "Internal server error");
-          }
+      try {
+        await session.transport.handlePostMessage(req, res, req.body);
+      } catch (err: any) {
+        if (!res.headersSent) {
+          res.status(500).send(err?.message || "Internal server error");
         }
-      } else {
-        res.status(500).send("No active SSE connection");
       }
     });
 
@@ -562,7 +666,7 @@ export class McpMikrotikServer {
       }
       log(`${color.green("[GATEWAY]")} MCP MikroTik Server v1.0.0 running on port ${PORT}`, "success");
       log(`${color.green("[MIKROTIK]")} Router API target: ${MIKROTIK_HOST}:${MIKROTIK_PORT}`, "info");
-      log(`${color.green("[SECURITY]")} MCP Auth Token active: ${OAUTH_ACCESS_TOKEN.slice(0, 12)}...`, "info");
+      log(`${color.green("[SECURITY]")} Bearer auth required; OAuth ${OAUTH_ENABLED ? "enabled" : "disabled"}; writes ${ALLOW_WRITE ? "enabled" : "read-only"}`, "info");
     });
   }
 }
@@ -571,5 +675,9 @@ const server = new McpMikrotikServer();
 if (process.argv.includes("--stdio")) {
   server.runStdio().catch(console.error);
 } else {
+  if (!MCP_TOKEN) {
+    console.error("MCP_TOKEN is required for HTTP mode. Set it in .env or the environment.");
+    process.exit(1);
+  }
   server.run().catch(console.error);
 }
