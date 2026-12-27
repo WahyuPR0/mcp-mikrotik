@@ -20,7 +20,10 @@ Model Context Protocol (MCP) Server for managing MikroTik RouterOS devices seaml
 - **Operations & Management**:
   - `mikrotik_ping`: Test network reachability and packet loss directly from the router.
   - `mikrotik_get_logs`: Live system logs for auditing and troubleshooting.
-  - `mikrotik_run_command`: Execute custom RouterOS API paths (e.g. `/ip/service/print`, `/system/clock/print`).
+  - `mikrotik_run_command`: Execute RouterOS API menus. Read-only by default (only `.../print`); set `MCP_ALLOW_WRITE=true` to allow writes.
+- **Port & Subnet Scanning** (runs from the machine hosting this server, not through RouterOS):
+  - `scan_ports`: TCP connect scan of one host (IPv4 or hostname); any port list or range up to `1-65535`.
+  - `scan_subnet`: Discover hosts with open ports on an IPv4 subnet (`/24` max, 65536 probes per call).
 
 ---
 
@@ -46,9 +49,13 @@ MIKROTIK_PORT=2022
 PORT=2024
 
 TIMEZONE=Asia/Jakarta
-MCP_TOKEN=your_secure_token
-MCP_CLIENT_ID=mcp-mikrotik-client
+MCP_TOKEN=your_secure_token          # required for HTTP mode
+MCP_CLIENT_ID=mcp-mikrotik-client    # optional OAuth
 MCP_CLIENT_SECRET=your_client_secret
+MCP_REDIRECT_URIS=http://127.0.0.1:3000/callback
+MCP_CORS_ORIGINS=                    # empty = CORS disabled
+MCP_ALLOW_WRITE=false                # read-only RouterOS commands by default
+MCP_SCAN_ALLOW=*                     # "*" = any IPv4 (default), or CIDR list to restrict
 ```
 
 ---
@@ -96,7 +103,8 @@ node build/index.js --stdio
 {
   "mcpServers": {
     "mcp-mikrotik": {
-      "serverUrl": "http://127.0.0.1:2024/sse?token=YOUR_MCP_TOKEN"
+      "serverUrl": "http://127.0.0.1:2024/sse",
+      "headers": { "Authorization": "Bearer YOUR_MCP_TOKEN" }
     }
   }
 }

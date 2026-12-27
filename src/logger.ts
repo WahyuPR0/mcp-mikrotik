@@ -48,7 +48,8 @@ export const log = (text: string, type: LogType = "success", date?: Date | numbe
   const formattedBadge = badgeColor(`[ ${badgeSymbol} ]`);
   const formattedTime = color.hex("#ff7f00")(timeFormatted);
 
-  console.log(formattedBadge, formattedTime, text);
+  // stderr so --stdio mode keeps stdout clean for JSON-RPC
+  console.error(formattedBadge, formattedTime, text);
 
   try {
     const cleanLine = `[ ${badgeSymbol} ] ${timeFormatted} ${stripAnsi(text)}\n`;
